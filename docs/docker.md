@@ -9,6 +9,6 @@ docker compose ps
 
 The container listens on port 3000 and serves both the API and React SPA. Its health probe uses the unauthenticated `GET /api/health` endpoint.
 
-The compose named volume `shopcoholic-data` is mounted at `/data`; the live database is `/data/shopcoholic.db`. Do not delete this volume during normal deployments.
+Compose bind-mounts the host directory `./data` at `/data` in the container. The live database is `data/shopcoholic.db` on the host (for this Windows checkout, `C:\Project\Shopcoholic\data\shopcoholic.db`) and `/data/shopcoholic.db` in the container. SQLite WAL and shared-memory files may appear beside it. Keep the host `data` directory when rebuilding or replacing containers; it is excluded from Git and the Docker build context.
 
-To make a consistent backup while the app is running, use SQLite's backup command from a compatible maintenance container or briefly stop the service, then copy the database together with its `-wal` and `-shm` files. Restore all three files as a set if they exist.
+To make a consistent backup, stop the service with `docker compose stop` and copy the entire host `data` directory, including any SQLite WAL files. For a live backup, use SQLite's backup command from a compatible maintenance tool instead of copying an active database.
