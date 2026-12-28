@@ -1,0 +1,10 @@
+.git
+.agents
+.codex
+node_modules
+**/node_modules
+data
+**/dist
+*.db
+*.db-*
+package-lock.json
