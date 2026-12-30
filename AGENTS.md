@@ -1,33 +1,22 @@
-# AGENTS.md — Shopcoholic Loyalty
+# Shopcoholic development guide
 
-## Locked Business Rules (DO NOT CHANGE)
-- **Earn basis:** RAW (pre-discount) purchase amount in MMK.
-  - `points_earned = Math.floor(raw_amount / 10000)` (below `10,000` = `0`).
-  - Calculate each purchase independently. Only earned points accumulate. Never add a previous purchase’s remainder to the current raw amount.
-  - `unused_mmk = raw_amount % 10000` applies only to the current receipt. If displayed, use "{points_earned} pts earned · {unused_mmk} MMK unused on this purchase (no carryover)".
-  - **Regression test:** A 54,000 MMK purchase earns 5 points. A separate 68,000 MMK purchase earns 6 points. The customer earns 11 points in total. The 4,000 MMK and 8,000 MMK remainders never combine.
-- **Redeem:** `10 pts = 3,000 MMK` discount (`N * 10` units allowed if `point_balance >= N * 10`).
-- **Net pay:** `Math.max(0, raw_amount - discount_mmk)`.
-- **Example:** `151,000` raw, redeem `10 pts` → `148,000` net, **15 pts earned** (RAW basis).
+Shopcoholic is a private CRM for the shop owner and authorized staff. Customers are records only. Read [scope](PROJECT_SCOPE.md), [business rules](BUSINESS_RULES.md), [storage](DATABASE.md), and [API](docs/api-schema.md) before changing workflows.
 
-## Architecture & DB Constraints
-- Use `better-sqlite3` with WAL mode and `FOREIGN KEYS = ON`.
-- Every checkout/reversal MUST run inside a single `db.transaction(...)` with `idempotency_key`.
-- Never delete ledger rows; refunds insert compensating `REVERSE` rows in `point_ledger`.
-- Normalize `phone` (digits/local format) before lookup or insert; enforce `UNIQUE(phone)`.
-- `customer_code` is auto-generated (`SHP-XXXXXX`) and `UNIQUE`.
-- Balance after checkout is the previous balance minus redeemed points plus points earned from raw amount. Redemption is limited by the balance before checkout.
-- The host `./data` directory is bind-mounted to `/data`; the SQLite file is `./data/shopcoholic.db` on the host and `/data/shopcoholic.db` in the container. Keep database and WAL files outside Git and the Docker build context. Preserve host data and existing backups during deployment.
-- The current API has no authentication and Compose publishes port 3000 on all interfaces; account for this before exposing the app.
+## Mandatory rules
 
-## UI & Coding Conventions
-- Single responsive React SPA (desktop webview + mobile bottom-nav/sticky-bar view).
-- Frontend stack: Vite, React, Tailwind CSS, shadcn-style components with Radix UI, Lucide icons, and Sonner toasts. Preserve the existing five-color palette, numeric input modes, tabular numbers, and 44px minimum touch targets.
-- Keep pure math in `server/src/domain/loyaltyEngine.js` with unit tests.
-- Ignore `data/`, `*.db*`, `dist/`, `node_modules/`, and `package-lock.json`.
+- Use integer MMK and integer points. Each positive purchase earns whole points independently on its original gross amount. No remainder, expiration or fractional credit.
+- The defaults are 1 point per 10,000 MMK and a 3,000 MMK discount per 10 points. Administrators can change the four positive rates with confirmation and an audit entry. Preserve the rates on every order.
+- Credit earnings first. Combine them with the opening balance. Limit redemption to whole blocks covered by both available points and the gross amount. Reject excessive discounts, invalid increments and negative balances.
+- A first purchase of 172,000 with 10 redeemed leaves 7 points and 169,000 payable. Separate purchases of 54,000 and 68,000 without redemption yield 11 points.
+- Revalidate the displayed calculation inside the same immediate transaction as checkout. Require fresh confirmation after a change. Use distinct idempotency keys, compare retries, keep zero-point orders, and never delete financial history.
+- Reversals restore redemption before removing earned points. Require an administrator and a reason. Flag insufficient funds without changing the order or wallet. Adjustments also require confirmation, a reason and administrator access.
 
-## Current Implementation Notes
-- A reversal subtracts earned points and restores redeemed points. If earned points have already been spent, the current implementation can leave a negative balance; changes require an explicit business policy decision.
-- Customer queries containing no phone digits can match every phone; name/code searches can return unrelated customers.
-- Wallet order controls are built from ledger entries, so zero-earned/zero-redeemed orders are not shown for reversal in the UI.
-- Checkout idempotency replay returns the existing order for a reused key without comparing request details. Use a unique key for each distinct checkout.
+## Architecture
+
+- Keep one React SPA, Vite, Tailwind, shadcn-style Radix UI, Lucide and Sonner. Reuse the branded palette, responsive sidebar, mobile navigation, sticky checkout, numeric input modes, tabular figures and 44px targets.
+- Keep all pure loyalty math in `server/src/domain/loyaltyEngine.js`. Vite and the server import this same file. Keep the Docker client build copy and Vite filesystem permissions scoped to the domain directory.
+- Use Express, parameterized SQL and `better-sqlite3` with WAL and foreign keys. Add numbered SQL migrations to `server/src/db/migrations`. Preserve the original schema fixture. Compute purchase totals from completed orders once. Use Asia/Yangon days and UTC storage.
+- Normalize Myanmar numbers before search and save. Enforce unique phone text and generated `SHP-XXXXXX` codes. Keep customer and user identities separate.
+- Require an active staff session for business APIs and enforce administrator permissions on the server. Scope staff history and exports to that operator. Never log credentials, password hashes, cookies or session secrets.
+- Preserve `./data`, its SQLite sidecars and all backups during deployment. Compose mounts it at `/data`. Exclude data, `*.db*`, environment secrets, build outputs, dependencies and lock files from source control and Docker context.
+- Use disposable databases for tests. Run the unit, integration, browser and build checks in [README](README.md). Update the documentation when a contract changes.

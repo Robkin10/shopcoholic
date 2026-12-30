@@ -1,14 +1,31 @@
-# Docker deployment
+# Deployment and backups
 
-`Dockerfile` has three stages: it builds the Vite bundle, installs and compiles the production Node dependencies (including `better-sqlite3`) on Debian Bookworm, then copies only the runtime server, dependencies, and built SPA into the final image.
+Compose builds the SPA and Node 22 native dependencies in separate stages. The runtime serves both from one Express process. The health probe checks `GET /api/health`. Compose binds to loopback by default and mounts `./data` at `/data`. The runtime user must be able to write the database directory.
+
+## Before upgrading
+
+Stop any other SQLite writers. If there is an existing Compose service, stop it before copying data. Prepare the environment as described in the [README](../README.md) first so Compose can resolve its configuration.
 
 ```powershell
-docker compose up -d --build
-docker compose ps
+docker compose stop
+if ($LASTEXITCODE -ne 0) { throw 'Check running services before continuing' }
+$backup = Join-Path (Split-Path (Get-Location) -Parent) ('Shopcoholic-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+if (Test-Path -LiteralPath $backup) { throw 'Backup already exists' }
+Copy-Item -LiteralPath .\data -Destination $backup -Recurse -ErrorAction Stop
+Get-ChildItem -LiteralPath $backup
 ```
 
-The container listens on port 3000 and serves both the API and React SPA. Its health probe uses the unauthenticated `GET /api/health` endpoint.
+Keep the entire copy, including SQLite WAL and shared memory files, outside the repository and Docker build context. Restrict access to the backup. It may contain customer details, password hashes and sessions. Keep environment secrets separately.
 
-Compose bind-mounts the host directory `./data` at `/data` in the container. The live database is `data/shopcoholic.db` on the host (for this Windows checkout, `C:\Project\Shopcoholic\data\shopcoholic.db`) and `/data/shopcoholic.db` in the container. SQLite WAL and shared-memory files may appear beside it. Keep the host `data` directory when rebuilding or replacing containers; it is excluded from Git and the Docker build context.
+## Start and inspect
 
-To make a consistent backup, stop the service with `docker compose stop` and copy the entire host `data` directory, including any SQLite WAL files. For a live backup, use SQLite's backup command from a compatible maintenance tool instead of copying an active database.
+```powershell
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail 50 shopcoholic
+```
+
+The first opening of the database runs [pending migrations](../DATABASE.md). For a new staff installation run `docker compose exec shopcoholic npm run create-admin --prefix server` interactively. Sign in, verify balances and history and check that the application reports healthy. Use `docker compose down` to stop the service without removing the bind mount.
+
+Keep the service private. For network deployment, terminate HTTPS at a trusted reverse proxy, set `SESSION_COOKIE_SECURE=true` and the appropriate `TRUST_PROXY_HOPS`, pass the original Host and protocol, and block direct external access to the backend. Use a stable random secret and keep the real `.env` outside Git and the build context.

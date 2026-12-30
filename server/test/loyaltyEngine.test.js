@@ -1,75 +1,72 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  calculateCheckout,
-  calculateEarning,
-  LoyaltyValidationError
-} from '../src/domain/loyaltyEngine.js';
+import { calculateCheckout, calculateEarning, LoyaltyValidationError } from '../src/domain/loyaltyEngine.js';
 
-test('earns points from the raw MMK amount at the locked threshold', () => {
-  const cases = [
-    [0, 0, 0],
-    [9_999, 0, 9_999],
-    [10_000, 1, 0],
-    [19_000, 1, 9_000],
-    [125_000, 12, 5_000],
-    [151_000, 15, 1_000]
-  ];
-
-  for (const [rawAmount, pointsEarned, unusedMmk] of cases) {
-    const result = calculateEarning(rawAmount);
-    assert.equal(result.pointsEarned, pointsEarned, `${rawAmount} MMK earned points`);
-    assert.equal(result.unusedMmk, unusedMmk, `${rawAmount} MMK remainder`);
-    assert.equal(
-      result.hint,
-      `${pointsEarned} pts earned · ${unusedMmk.toLocaleString('en-US')} MMK unused on this purchase (no carryover)`
-    );
+const cases = [
+  [0, 172000, 17, 17, 10, 10, 3000, 169000, 7],
+  [7, 68000, 6, 13, 10, 10, 3000, 65000, 3],
+  [3, 95000, 9, 12, 10, 0, 0, 95000, 12],
+  [12, 185000, 18, 30, 30, 30, 9000, 176000, 0],
+  [0, 9000, 0, 0, 0, 0, 0, 9000, 0],
+  [20, 5000, 0, 20, 10, 10, 3000, 2000, 10]
+];
+cases.forEach(
+  (
+    [
+      previousPoints,
+      rawAmount,
+      pointsEarned,
+      availablePoints,
+      maxRedeemablePoints,
+      pointsRedeemed,
+      discountMmk,
+      netAmount,
+      projectedBalance
+    ],
+    i
+  ) => {
+    test(`Acceptance ${i + 1} – ${rawAmount} MMK with ${pointsRedeemed} points redeemed`, () => {
+      assert.deepEqual(
+        calculateCheckout({ pointBalance: previousPoints, rawAmount, pointsToRedeem: pointsRedeemed }),
+        {
+          previousPoints,
+          rawAmount,
+          pointsEarned,
+          availablePoints,
+          maxRedeemablePoints,
+          pointsRedeemed,
+          discountMmk,
+          netAmount,
+          projectedBalance
+        }
+      );
+    });
   }
+);
+for (const [n, pointBalance, rawAmount, pointsToRedeem, code] of [
+  [7, 25, 9000, 15, 'INVALID_REDEMPTION_UNIT'],
+  [8, 9, 9000, 10, 'INSUFFICIENT_POINTS'],
+  [9, 50, 2000, 10, 'DISCOUNT_EXCEEDS_GROSS']
+])
+  test(`Acceptance ${n} – ${code}`, () =>
+    assert.throws(() => calculateCheckout({ pointBalance, rawAmount, pointsToRedeem }), { code }));
+
+test('Acceptance 10 – each receipt earns independently', () => {
+  const first = calculateCheckout({ pointBalance: 0, rawAmount: 54000 });
+  const second = calculateCheckout({ pointBalance: first.projectedBalance, rawAmount: 68000 });
+  assert.deepEqual([first.pointsEarned, second.pointsEarned, second.projectedBalance], [5, 6, 11]);
 });
-
-test('separate purchases add earned points without carrying over MMK remainders', () => {
-  const first = calculateCheckout({ rawAmount: 54_000, pointBalance: 0 });
-  const second = calculateCheckout({ rawAmount: 68_000, pointBalance: first.projectedBalance });
-
-  assert.equal(first.pointsEarned, 5);
-  assert.equal(first.unusedMmk, 4_000);
-  assert.equal(first.projectedBalance, 5);
-  assert.equal(second.pointsEarned, 6);
-  assert.equal(second.unusedMmk, 8_000);
-  assert.equal(second.projectedBalance, 11);
-  assert.equal(second.remainderHint, '6 pts earned · 8,000 MMK unused on this purchase (no carryover)');
-});
-
-test('a 10-point redemption discounts 3,000 MMK while still earning from raw amount', () => {
-  const example125k = calculateCheckout({ rawAmount: 125_000, pointBalance: 25, pointsToRedeem: 10 });
-  assert.equal(example125k.discountMmk, 3_000);
-  assert.equal(example125k.netAmount, 122_000);
-  assert.equal(example125k.pointsEarned, 12);
-  assert.equal(example125k.projectedBalance, 27);
-
-  const example151k = calculateCheckout({ rawAmount: 151_000, pointBalance: 25, pointsToRedeem: 10 });
-  assert.deepEqual(example151k, {
-    rawAmount: 151_000,
-    discountMmk: 3_000,
-    netAmount: 148_000,
-    pointsEarned: 15,
-    pointsRedeemed: 10,
-    unusedMmk: 1_000,
-    remainderHint: '15 pts earned · 1,000 MMK unused on this purchase (no carryover)',
-    projectedBalance: 30
-  });
-});
-
-test('supports multiple 10-point redemption units and never makes net amount negative', () => {
-  const result = calculateCheckout({ rawAmount: 5_000, pointBalance: 20, pointsToRedeem: 20 });
-  assert.equal(result.discountMmk, 6_000);
-  assert.equal(result.netAmount, 0);
-  assert.equal(result.projectedBalance, 0);
-});
-
-test('rejects an insufficient point balance', () => {
-  assert.throws(
-    () => calculateCheckout({ rawAmount: 125_000, pointBalance: 9, pointsToRedeem: 10 }),
-    (error) => error instanceof LoyaltyValidationError && error.code === 'INSUFFICIENT_POINTS'
-  );
+test('Whole gross MMK and valid points only', () => {
+  for (const amount of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])
+    assert.throws(() => calculateEarning(amount), LoyaltyValidationError);
+  for (const pointsToRedeem of [-10, 0.5, 1, 5, 7, 9, 11, 15, 19, 25, 35])
+    assert.throws(
+      () => calculateCheckout({ rawAmount: 500000, pointBalance: 50, pointsToRedeem }),
+      LoyaltyValidationError
+    );
+  for (const amount of [9999, 10000, 19999, 20000, 99999, 100000, 125000, 151000])
+    assert.equal(calculateEarning(amount).pointsEarned, Math.floor(amount / 10000));
+  const sale = calculateCheckout({ pointBalance: 25, rawAmount: 151000, pointsToRedeem: 10 });
+  assert.deepEqual([sale.pointsEarned, sale.netAmount, sale.projectedBalance], [15, 148000, 30]);
+  assert.equal(calculateCheckout({ pointBalance: 10, rawAmount: 3000, pointsToRedeem: 10 }).netAmount, 0);
 });

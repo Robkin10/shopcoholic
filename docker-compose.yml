@@ -4,11 +4,14 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "3000:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
       DB_PATH: /data/shopcoholic.db
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env before starting}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-0}
     volumes:
       - type: bind
         source: ./data

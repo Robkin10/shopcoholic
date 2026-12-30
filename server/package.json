@@ -7,11 +7,15 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test": "node --test",
-    "test:integration": "node --test integration/noCarryover.mjs"
+    "test:integration": "node --test integration/noCarryover.mjs integration/auth.mjs integration/crm.mjs",
+    "create-admin": "node src/cli/create-admin.js"
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
     "better-sqlite3": "^11.8.1",
-    "express": "^5.1.0"
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.7.6",
+    "express-session": "^1.19.0"
   },
   "allowScripts": {
     "better-sqlite3@11.10.0": true

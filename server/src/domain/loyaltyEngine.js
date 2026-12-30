@@ -1,6 +1,9 @@
-export const EARNING_THRESHOLD_MMK = 10_000;
-export const REDEMPTION_POINTS_UNIT = 10;
-export const REDEMPTION_DISCOUNT_MMK = 3_000;
+export const DEFAULT_RATES = Object.freeze({
+  earning_threshold: 10000,
+  points_per_threshold: 1,
+  redemption_block: 10,
+  discount_per_block: 3000
+});
 
 export class LoyaltyValidationError extends Error {
   constructor(message, code = 'LOYALTY_VALIDATION_ERROR') {
@@ -10,70 +13,59 @@ export class LoyaltyValidationError extends Error {
   }
 }
 
-function assertMoney(value, fieldName) {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new LoyaltyValidationError(`${fieldName} must be a non-negative whole number.`, 'INVALID_AMOUNT');
+function whole(n, label, minimum = 0) {
+  if (!Number.isSafeInteger(n) || n < minimum) {
+    throw new LoyaltyValidationError(
+      `${label} must be a whole number of at least ${minimum}.`,
+      'INVALID_AMOUNT'
+    );
   }
+  return n;
 }
 
-function assertPoints(value, fieldName) {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new LoyaltyValidationError(`${fieldName} must be a non-negative whole number.`, 'INVALID_POINTS');
-  }
-}
-
-function assertBalance(value) {
-  if (!Number.isSafeInteger(value)) {
-    throw new LoyaltyValidationError('point_balance must be a whole number.', 'INVALID_POINTS');
-  }
-}
-
-/** Calculates rewards from the original purchase amount, never the discounted amount. */
-export function calculateEarning(rawAmount) {
-  assertMoney(rawAmount, 'raw_amount');
-
-  const pointsEarned = Math.floor(rawAmount / EARNING_THRESHOLD_MMK);
-  const unusedMmk = rawAmount % EARNING_THRESHOLD_MMK;
-
+export function calculateEarning(rawAmount, rates = DEFAULT_RATES) {
+  whole(rawAmount, 'Gross purchase amount', 1);
+  const units = Math.floor(rawAmount / whole(rates.earning_threshold, 'Earning threshold', 1));
   return {
-    pointsEarned,
-    unusedMmk,
-    hint: `${pointsEarned} pts earned · ${unusedMmk.toLocaleString('en-US')} MMK unused on this purchase (no carryover)`
+    pointsEarned: whole(units * whole(rates.points_per_threshold, 'Points per threshold', 1), 'Points earned')
   };
 }
 
-export function calculateDiscount(pointsToRedeem) {
-  assertPoints(pointsToRedeem, 'points_to_redeem');
-  if (pointsToRedeem % REDEMPTION_POINTS_UNIT !== 0) {
-    throw new LoyaltyValidationError(
-      `Points redeemed must be in ${REDEMPTION_POINTS_UNIT}-point units.`,
-      'INVALID_REDEMPTION_UNIT'
-    );
-  }
-
-  return (pointsToRedeem / REDEMPTION_POINTS_UNIT) * REDEMPTION_DISCOUNT_MMK;
+export function calculateDiscount(points, rates = DEFAULT_RATES) {
+  whole(points, 'Redeemed points');
+  const block = whole(rates.redemption_block, 'Redemption block', 1);
+  if (points % block)
+    throw new LoyaltyValidationError(`Redeem in blocks of ${block} points.`, 'INVALID_REDEMPTION_UNIT');
+  return whole((points / block) * whole(rates.discount_per_block, 'Discount per block', 1), 'Discount');
 }
 
-export function calculateCheckout({ rawAmount, pointBalance, pointsToRedeem = 0 }) {
-  assertMoney(rawAmount, 'raw_amount');
-  assertBalance(pointBalance);
-  assertPoints(pointsToRedeem, 'points_to_redeem');
+export function redeemablePoints(balance, rates, grossAmount = Number.MAX_SAFE_INTEGER) {
+  const block = whole(rates.redemption_block, 'Redemption block', 1);
+  const discount = whole(rates.discount_per_block, 'Discount per block', 1);
+  return Math.min(Math.floor(balance / block), Math.floor(grossAmount / discount)) * block;
+}
 
-  if (pointsToRedeem > 0 && pointsToRedeem > pointBalance) {
-    throw new LoyaltyValidationError('Insufficient point balance for this redemption.', 'INSUFFICIENT_POINTS');
+// Called by both the live preview and the server inside the write transaction.
+export function calculateCheckout({ rawAmount, pointBalance, pointsToRedeem = 0, rates = DEFAULT_RATES }) {
+  whole(pointBalance, 'Previous balance');
+  const { pointsEarned } = calculateEarning(rawAmount, rates);
+  const availablePoints = whole(pointBalance + pointsEarned, 'Available points');
+  const maxRedeemablePoints = redeemablePoints(availablePoints, rates, rawAmount);
+  const discountMmk = calculateDiscount(pointsToRedeem, rates);
+  if (pointsToRedeem > availablePoints)
+    throw new LoyaltyValidationError('Insufficient points.', 'INSUFFICIENT_POINTS');
+  if (pointsToRedeem > maxRedeemablePoints || discountMmk > rawAmount) {
+    throw new LoyaltyValidationError('Discount exceeds the purchase amount.', 'DISCOUNT_EXCEEDS_GROSS');
   }
-
-  const earning = calculateEarning(rawAmount);
-  const discountMmk = calculateDiscount(pointsToRedeem);
-
   return {
     rawAmount,
-    discountMmk,
-    netAmount: Math.max(0, rawAmount - discountMmk),
-    pointsEarned: earning.pointsEarned,
+    previousPoints: pointBalance,
+    pointsEarned,
+    availablePoints,
+    maxRedeemablePoints,
     pointsRedeemed: pointsToRedeem,
-    unusedMmk: earning.unusedMmk,
-    remainderHint: earning.hint,
-    projectedBalance: pointBalance - pointsToRedeem + earning.pointsEarned
+    discountMmk,
+    netAmount: rawAmount - discountMmk,
+    projectedBalance: availablePoints - pointsToRedeem
   };
 }

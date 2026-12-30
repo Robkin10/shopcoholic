@@ -2,129 +2,114 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { openDatabase } from './db/database.js';
-import { AppError, nonNegativeInteger, optionalText, requireText } from './http.js';
+import session from 'express-session';
+import { defaultDbPath, openDatabase } from './db/database.js';
+import { AppError, positiveId, requireText } from './http.js';
 import { createCustomerService } from './services/customerService.js';
-import { createCheckoutService } from './services/checkoutService.js';
+import { requireAdmin, installAdmin } from './services/admin.js';
+import { dashboard, report, history, insights } from './services/reporting.js';
+import { createCheckoutService, checkoutInput, ratesFor } from './services/checkoutService.js';
+import { createAuth, protectMutations, SESSION_COOKIE } from './auth/auth.js';
+import { SqliteSessionStore } from './auth/sessionStore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-function positiveId(value, fieldName) {
-  const parsed = nonNegativeInteger(value, fieldName);
-  if (parsed < 1) throw new AppError(400, 'INVALID_INPUT', `${fieldName} must be greater than zero.`);
-  return parsed;
-}
-
-function escapeLike(value) {
-  return value.replace(/[\\%_]/g, '\\$&');
-}
-
-function normalizedSearchDigits(value) {
-  let digits = value.replace(/\D/g, '');
-  if (digits.startsWith('0095')) digits = `0${digits.slice(4)}`;
-  else if (digits.startsWith('95')) digits = `0${digits.slice(2)}`;
-  else if (digits.startsWith('9')) digits = `0${digits}`;
-  return digits;
-}
-
-function readPointsToRedeem(body) {
-  if (body.points_to_redeem !== undefined) {
-    return nonNegativeInteger(body.points_to_redeem, 'points_to_redeem');
+export function createApp({
+  dbPath = process.env.DB_PATH || defaultDbPath,
+  sessionSecret = process.env.SESSION_SECRET,
+  secureCookies = process.env.SESSION_COOKIE_SECURE === 'true',
+  trustProxyHops = Number(process.env.TRUST_PROXY_HOPS || 0)
+} = {}) {
+  if (typeof sessionSecret !== 'string' || sessionSecret.length < 32) {
+    throw new Error('SESSION_SECRET must be set to a random value of at least 32 characters.');
   }
-  if (body.redeem_units !== undefined) {
-    const units = nonNegativeInteger(body.redeem_units, 'redeem_units');
-    const points = units * 10;
-    if (!Number.isSafeInteger(points)) {
-      throw new AppError(400, 'INVALID_INPUT', 'redeem_units is too large.');
-    }
-    return points;
+  if (!Number.isSafeInteger(trustProxyHops) || trustProxyHops < 0) {
+    throw new Error('TRUST_PROXY_HOPS must be a non-negative integer.');
   }
-  return 0;
-}
-
-export function createApp({ dbPath = process.env.DB_PATH || '/data/shopcoholic.db' } = {}) {
   const db = openDatabase(dbPath);
   const customerService = createCustomerService(db);
   const checkoutService = createCheckoutService(db);
   const app = express();
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '64kb' }));
+  if (trustProxyHops) app.set('trust proxy', trustProxyHops);
+  app.use('/api', (_req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
+  app.use('/api', protectMutations);
+  app.use(express.json({ limit: '375kb' }));
+  app.use((req, res, next) => {
+    res.set({
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'same-origin',
+      'Content-Security-Policy':
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'"
+    });
+    if (!req.body) req.body = {};
+    next();
+  });
+  app.use(
+    session({
+      name: SESSION_COOKIE,
+      secret: sessionSecret,
+      store: new SqliteSessionStore(db),
+      resave: false,
+      saveUninitialized: false,
+      cookie: { httpOnly: true, sameSite: 'lax', secure: secureCookies || 'auto', path: '/' }
+    })
+  );
 
   app.get('/api/health', (_req, res) => {
     const journalMode = db.pragma('journal_mode', { simple: true });
     res.json({ status: 'ok', database: 'ready', journal_mode: String(journalMode).toUpperCase() });
   });
 
-  app.get('/api/customers', (req, res) => {
-    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    let customers;
-    if (!query) {
-      customers = db.prepare(`
-        SELECT id, customer_code, name, phone, address, point_balance, created_at
-        FROM customers ORDER BY id DESC LIMIT 100
-      `).all();
-    } else {
-      const textPattern = `%${escapeLike(query.toLowerCase())}%`;
-      const phonePattern = `%${escapeLike(normalizedSearchDigits(query))}%`;
-      customers = db.prepare(`
-        SELECT id, customer_code, name, phone, address, point_balance, created_at
-        FROM customers
-        WHERE lower(name) LIKE ? ESCAPE '\\'
-           OR lower(customer_code) LIKE ? ESCAPE '\\'
-           OR phone LIKE ? ESCAPE '\\'
-        ORDER BY id DESC LIMIT 100
-      `).all(textPattern, textPattern, phonePattern);
+  const auth = createAuth(db, { secureCookies });
+  app.use('/api/auth', auth.router);
+  app.use('/api', auth.requireStaff);
+
+  installAdmin(app, db);
+  app.get('/api/context', (req, res) => {
+    const brand = db.prepare('SELECT shop_name,logo FROM settings').get();
+    res.json({ brand, rates: ratesFor(db) });
+  });
+  app.get('/api/dashboard', (req, res) =>
+    res.json(dashboard(db, req.staff, positiveId(req.query.days ?? 14)))
+  );
+  app.get('/api/customers', (req, res) => res.json(customerService.list(req.query)));
+  app.post('/api/customers', (req, res) => res.status(201).json(customerService.save(req.body, req.staff)));
+  app.put('/api/customers/:id', (req, res) =>
+    res.json(customerService.save(req.body, req.staff, positiveId(req.params.id)))
+  );
+  app.get(['/api/customers/:id/ledger', '/api/customers/:id'], (req, res) => {
+    const data = customerService.profile(positiveId(req.params.id));
+    if (req.staff.role !== 'ADMIN') {
+      data.ledger = data.ledger.map(({ raw_amount, discount_mmk, net_amount, note, ...entry }) => entry);
+      for (const field of ['gross', 'net', 'discounts']) delete data.customer[field];
     }
-    res.json({ customers });
+    res.json(data);
   });
-
-  app.post('/api/customers', (req, res) => {
-    const customer = customerService.create({
-      name: requireText(req.body?.name, 'name', { maxLength: 120 }),
-      phone: req.body?.phone,
-      address: optionalText(req.body?.address, 'address', { maxLength: 500 })
-    });
-    res.status(201).json({ customer });
+  app.post('/api/customers/:id/adjust', requireAdmin, (req, res) => {
+    res.json(checkoutService.adjust(positiveId(req.params.id), req.staff.id, req.body));
   });
-
-  app.get('/api/customers/:id/ledger', (req, res) => {
-    const customerId = positiveId(req.params.id, 'customer id');
-    const customer = db.prepare(`
-      SELECT id, customer_code, name, phone, address, point_balance, created_at
-      FROM customers WHERE id = ?
-    `).get(customerId);
-    if (!customer) throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found.');
-
-    const ledger = db.prepare(`
-      SELECT l.id, l.order_id, l.entry_type, l.delta_points, l.note, l.created_at,
-        o.raw_amount, o.discount_mmk, o.net_amount, o.status AS order_status
-      FROM point_ledger l
-      LEFT JOIN orders o ON o.id = l.order_id
-      WHERE l.customer_id = ?
-      ORDER BY l.id DESC
-    `).all(customerId);
-    res.json({ customer, ledger });
-  });
-
   app.post('/api/checkouts', (req, res) => {
-    const idempotencyKey = requireText(req.body?.idempotency_key, 'idempotency_key', { maxLength: 200 });
-    const result = checkoutService.checkout({
-      customerId: positiveId(req.body?.customer_id, 'customer_id'),
-      rawAmount: nonNegativeInteger(req.body?.raw_amount, 'raw_amount'),
-      pointsToRedeem: readPointsToRedeem(req.body ?? {}),
-      idempotencyKey
-    });
+    const result = checkoutService.checkout(checkoutInput(req.body, req.staff.id));
     res.status(result.idempotent ? 200 : 201).json(result);
   });
-
-  app.post('/api/orders/:id/reverse', (req, res) => {
+  app.get('/api/orders', (req, res) => res.json(history(db, req.query, req.staff)));
+  app.post('/api/orders/:id/reverse', requireAdmin, (req, res) => {
     const result = checkoutService.reverse({
-      orderId: positiveId(req.params.id, 'order id'),
-      idempotencyKey: requireText(req.body?.idempotency_key, 'idempotency_key', { maxLength: 200 })
+      orderId: positiveId(req.params.id),
+      operator: req.staff.id,
+      reason: req.body.reason,
+      idempotencyKey: requireText(req.body.idempotency_key, 'Request key', { maxLength: 200 })
     });
     res.status(result.idempotent ? 200 : 201).json(result);
   });
+  app.get('/api/reports/:type', requireAdmin, (req, res) => res.json(report(db, req.params.type, req.query)));
+  app.get('/api/insights/:type', requireAdmin, (req, res) => res.json(insights(db, req.params.type)));
 
   const clientDist = path.resolve(__dirname, '../../client/dist');
   if (fs.existsSync(clientDist)) {
@@ -132,14 +117,20 @@ export function createApp({ dbPath = process.env.DB_PATH || '/data/shopcoholic.d
     app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => res.sendFile(path.join(clientDist, 'index.html')));
   }
 
-  app.use((req, _res, next) => next(new AppError(404, 'NOT_FOUND', `No route for ${req.method} ${req.path}.`)));
+  app.use((req, _res, next) =>
+    next(new AppError(404, 'NOT_FOUND', `No route for ${req.method} ${req.path}.`))
+  );
 
   app.use((error, _req, res, _next) => {
     if (error instanceof SyntaxError && 'body' in error) {
-      return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Request body must be valid JSON.' } });
+      return res
+        .status(400)
+        .json({ error: { code: 'INVALID_JSON', message: 'Request body must be valid JSON.' } });
     }
+    if (error.type === 'entity.too.large')
+      return res.status(413).json({ error: { code: 'TOO_LARGE', message: 'Request too large.' } });
     const status = error instanceof AppError ? error.status : 500;
-    if (status >= 500) console.error(error);
+    if (status >= 500) console.error(error.code ?? error.name);
     return res.status(status).json({
       error: {
         code: error instanceof AppError ? error.code : 'INTERNAL_ERROR',

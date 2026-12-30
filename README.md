@@ -1,94 +1,75 @@
-# Shopcoholic Point Rewards
+# Shopcoholic
 
-A responsive point-of-sale loyalty app for Shopcoholic. It has one React interface for desktop and mobile, an Express API, and a durable SQLite wallet ledger.
+Shopcoholic is an internal CRM and loyalty management system for a Myanmar retail shop. Owners manage customers, purchases, loyalty discounts, staff accounts, reports and audit history. Authorized staff register customers and process purchases. Customers have no accounts.
 
-The frontend uses React, Vite, Tailwind CSS, shadcn-style components, Radix UI, Lucide icons, and Sonner notifications. The backend uses Node.js, Express, and SQLite through `better-sqlite3`.
+The app runs a React SPA with Vite, Tailwind, Radix UI, Lucide and Sonner. Express serves the production build and JSON API. SQLite uses `better-sqlite3`, WAL and foreign keys. Sessions live in SQLite. Excel files are generated in the browser with `write-excel-file`.
 
-## Run with Docker
+## First install or upgrade with Docker
+
+Use Docker Compose and PowerShell from the repository root. If upgrading, first stop all writers and make a complete backup as described in [deployment notes](docs/docker.md). Preserve the existing `data` folder and any existing `.env`.
+
+Create a local `.env` only if missing. This command generates a random session secret without printing it.
 
 ```powershell
+if (-not (Test-Path -LiteralPath .env)) {
+  $secret = node -e "console.log(require('node:crypto').randomBytes(48).toString('hex'))"
+  (Get-Content .env.example) -replace '^SESSION_SECRET=$', "SESSION_SECRET=$secret" | Set-Content -Encoding ascii .env
+  Remove-Variable secret
+}
+docker compose config --quiet
 docker compose up -d --build
+docker compose ps
 ```
 
-Open `http://localhost:3000`. The database is stored on the host at `data/shopcoholic.db`. Compose mounts the host's `data` directory at `/data` in the container; SQLite is configured for WAL mode and foreign keys on every server connection. The host data directory is excluded from Git and the Docker build context.
+If Node is unavailable on the host, copy `.env.example` to `.env` and supply a long random `SESSION_SECRET` from your password manager. If upgrading an existing environment, add missing keys without rotating an active secret unnecessarily.
 
-The app has no authentication, and Compose publishes port 3000 on all host interfaces. Run it on a trusted network or add access controls before exposing it.
-
-To stop the application without deleting data:
+Startup creates the database or applies pending migrations automatically. For an installation with no internal users, create the first administrator using the interactive command below.
 
 ```powershell
-docker compose down
+docker compose exec shopcoholic npm run create-admin --prefix server
 ```
 
-To back up the database, stop the service and copy the entire host `data` directory, including any SQLite WAL files. See [deployment notes](docs/docker.md) for details.
+Enter a username, full name and password twice. Use 3–64 letters, digits, dots, underscores or hyphens for the username. The password needs at least 12 characters and at most 72 UTF-8 bytes. Password entry is hidden. This command refuses to run once an internal account exists. Sign in at [localhost](http://localhost:3000) and create other accounts in **User Management**. There are no default credentials or public setup routes.
+
+## Configuration
+
+| Variable | Purpose |
+| --- | --- |
+| `SESSION_SECRET` | Required random secret of at least 32 characters. Keep it private and stable. |
+| `SESSION_COOKIE_SECURE` | Use `true` behind HTTPS. Local HTTP uses `false`. The server also detects secure requests. |
+| `TRUST_PROXY_HOPS` | Defaults to 0. Set the actual trusted proxy count only when direct access to Express is blocked. |
+| `BIND_ADDRESS`, `HOST_PORT` | Compose publishes to `127.0.0.1:3000` by default. |
+| `DB_PATH`, `PORT` | Express and the administrator CLI share the database path. Compose sets `/data/shopcoholic.db` and port 3000. |
+
+Keep this application on an internal network. For remote staff, use a trusted HTTPS reverse proxy, preserve the Host header and forward the original protocol. Restrict access to the proxy. See [Docker deployment](docs/docker.md).
 
 ## Local development
 
-Requires Node.js 22+ plus a working native build toolchain for `better-sqlite3` if a prebuilt binary is not available for your Node version.
+Use Node.js 22 and npm. The native SQLite binding must match the Node version. A native build toolchain may be necessary if no prebuilt binary is available. Use a separate working database for development.
 
 ```powershell
-# From the project root, install dependencies.
 npm.cmd install --prefix server
 npm.cmd install --prefix client
-
-# In one PowerShell terminal, use an absolute host database path.
-$env:DB_PATH = Join-Path (Get-Location) 'data\shopcoholic.db'
+$env:DB_PATH = Join-Path (Get-Location) 'data\development.db'
+$env:SESSION_SECRET = node -e "console.log(require('node:crypto').randomBytes(48).toString('hex'))"
+npm.cmd run create-admin --prefix server
 npm.cmd run dev --prefix server
-
-# In a second terminal, from the project root:
-npm.cmd run dev --prefix client
 ```
 
-The Vite dev server runs on `http://localhost:5173` and proxies `/api` to Express on port `3000`. Set `DB_PATH` in the server terminal before starting it; without it, the server defaults to `/data/shopcoholic.db`.
+Run `npm.cmd run dev --prefix client` in another terminal. Open [Vite](http://localhost:5173). Its `/api` proxy targets Express on port 3000. The CLI and Express read the shell environment directly. Compose reads the root `.env`. To serve the built frontend locally, run the build and use `npm.cmd start --prefix server`.
 
 ## Verification
 
 ```powershell
-npm test --prefix server
-npm run test:integration --prefix server
-npm run build --prefix client
-docker compose config
+npm.cmd test --prefix server
+npm.cmd run test:integration --prefix server
+npm.cmd run build --prefix client
+docker build -t shopcoholic-check:local .
+docker run --rm shopcoholic-check:local npm test --prefix server
+docker run --rm shopcoholic-check:local npm run test:integration --prefix server
+npm.cmd run test:browser --prefix client
 ```
 
-The unit suite covers reward thresholds, independent purchases, 10-point redemption (including the 25 → 27 balance example), net-pay clamping, and insufficient balance handling. The integration test checks consecutive checkout transactions against SQLite and requires the `better-sqlite3` native binding.
+The Docker checks provide a Node 22 alternative when the host SQLite binding is unavailable. Tests create their own databases. Browser tests use the built test image, a random loopback port, a disposable administrator and installed Edge. Use `BROWSER_CHANNEL=chrome` to select installed Chrome. Screenshots land in the system temporary directory. Neither package defines a lint script.
 
-## Reward rules
-
-- Points always use the original, pre-discount amount: `Math.floor(raw_amount / 10000)`. A purchase below 10,000 MMK earns zero points.
-- The unused part is `raw_amount % 10000`; for example, `125,000 MMK` earns `12 pts` with `5,000 MMK` unused on this purchase. Remainders do not carry over between purchases.
-- Every 10 redeemed points discounts 3,000 MMK. Multiple units are supported up to the customer's balance before the purchase. Points earned on the same purchase cannot fund its redemption.
-- Net payable is `Math.max(0, raw_amount - discount_mmk)`. If the discount exceeds the purchase amount, the net is zero and the selected points are still redeemed in full.
-- The updated balance is the previous balance minus redeemed points plus points earned on the raw purchase.
-- Checkout and reversal create immutable ledger entries inside a SQLite transaction. Reversals use compensating entries instead of deleting history.
-
-For example, separate purchases of 54,000 MMK and 68,000 MMK earn 5 and 6 points respectively, for 11 points total. Their 4,000 MMK and 8,000 MMK remainders do not combine.
-
-## Shop workflow
-
-1. Find a customer by phone, code, or name, or add one using their name and phone. Myanmar phone formats are normalized, duplicate normalized phones are rejected, and a new customer receives an `SHP-XXXXXX` code with a zero-point balance.
-2. Select the customer, enter the raw purchase amount in whole MMK, and optionally choose 10-point redemption units. The checkout preview shows the discount, net payable, points earned, unused amount for this purchase, and projected wallet balance.
-3. Complete checkout. The server records the order and point ledger entries and updates the wallet in one transaction. The checkout idempotency key prevents the same request from changing the balance twice.
-4. Open Wallet to review point activity. To reverse an available completed order, confirm the reversal; the server marks it reversed, removes the points it earned, restores any redeemed points, and records compensating entries. The current implementation can leave a negative balance if previously earned points have already been spent.
-
-Current interface limitations:
-
-- Name and code searches can return unrelated customers because an empty normalized phone search currently matches every phone. Verify the selected customer's phone and code.
-- The Wallet screen derives its order controls from ledger entries. An order that both earned and redeemed zero points has no ledger entry and is not shown there for reversal, although the reversal API accepts an order ID.
-- Reuse an idempotency key only for the same checkout request. The current checkout API returns the existing order for a reused key without checking whether the new request has different details.
-
-## API
-
-- `GET /api/health` checks database readiness and reports the journal mode.
-- `GET /api/customers?q=`, `POST /api/customers`, and `GET /api/customers/:id/ledger` manage customer lookup, creation, and wallet history.
-- `POST /api/checkouts` completes a checkout; `POST /api/orders/:id/reverse` reverses an order. Both require an `idempotency_key`.
-
-See [the API contract](docs/api-schema.md) for request bodies and error responses.
-
-## Project structure
-
-- `server/src/domain/loyaltyEngine.js` — earning and redemption calculations.
-- `server/src/db/schema.sql` — customer, order, and ledger schema.
-- `server/src/services/checkoutService.js` — atomic checkout and reversal transactions.
-- `client/src/pages/` — responsive checkout, customer, and ledger views.
-
-See [the API contract](docs/api-schema.md) and [deployment notes](docs/docker.md) for request shapes and operational details.
+See [scope](PROJECT_SCOPE.md), [rules and acceptance cases](BUSINESS_RULES.md), [database](DATABASE.md), [HTTP contract](docs/api-schema.md) and [development guide](AGENTS.md).

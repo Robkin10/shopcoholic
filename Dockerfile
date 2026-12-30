@@ -3,6 +3,7 @@ WORKDIR /build/client
 COPY client/package.json ./
 RUN npm install
 COPY client/ ./
+COPY server/src/domain/ ../server/src/domain/
 RUN npm run build
 
 FROM node:22-bookworm-slim AS server-deps
